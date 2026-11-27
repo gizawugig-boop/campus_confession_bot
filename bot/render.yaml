@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: campus-confession-bot
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app:api --host 0.0.0.0 --port $PORT
+    healthCheckPath: /
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: ADMIN_CHAT_ID
+        sync: false
+      - key: ADMIN_USER_IDS
+        sync: false
+      - key: PUBLIC_CHANNEL_ID
+        sync: false
+      - key: WEBHOOK_SECRET
+        sync: false
+      - key: DATABASE_PATH
+        value: /tmp/campus_confessions.sqlite3
