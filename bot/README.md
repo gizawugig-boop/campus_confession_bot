@@ -7,6 +7,7 @@ A Telegram bot built with Python, FastAPI, and a webhook for Render. The interac
 - `/confess` (also `/submit`) guides a student through writing and previewing a confession, then selecting 1–3 categories before moderator review.
 - `/start` displays the CC Confessions welcome message and a persistent reply keyboard with Confess, Profile, and Help buttons.
 - A moderator must approve each confession before it is posted to the public channel.
+- Each approved channel post has a red **View/Add Comments** button that opens the confession's page in the bot. From there, users can add anonymous comments or browse comments eight at a time.
 - `/profile` opens a three-screen profile flow: Profile, Profile Customization, then Profile Details & Visibility. Each screen replaces the previous one and includes a back button. Students can edit a nickname, bio, emoji, campus, year, and gender; profile data stays private and is never added to a public confession.
 - `/myconfessions` shows recent submission statuses.
 - **Contact Admin** and `/contact` accept a 5–2,000 character message, share the sender's Telegram ID and username with moderators, and let authorized moderators reply by replying to the contact request in the moderator group.

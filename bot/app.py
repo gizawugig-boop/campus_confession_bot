@@ -82,6 +82,13 @@ db.execute("""CREATE TABLE IF NOT EXISTS contact_requests (
     admin_message_id INTEGER UNIQUE,
     status TEXT NOT NULL DEFAULT 'pending'
 )""")
+db.execute("""CREATE TABLE IF NOT EXISTS comments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    confession_id TEXT NOT NULL,
+    user_id INTEGER NOT NULL,
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+)""")
 # Keep existing databases from the first starter version working.
 existing_columns = {row[1] for row in db.execute("PRAGMA table_info(confessions)")}
 if "user_id" not in existing_columns:
@@ -112,6 +119,58 @@ def ensure_profile(user_id: int) -> sqlite3.Row:
 
 
 WELCOME_TEXT = "Welcome to CC Confessions! Use \u270f\ufe0f Confess to submit an anonymous confession."
+
+
+async def comments_menu(confession_id: str) -> tuple[str, InlineKeyboardMarkup]:
+    async with db_lock:
+        confession = db.execute(
+            "SELECT number, body FROM confessions WHERE id = ? AND status = 'approved'",
+            (confession_id,),
+        ).fetchone()
+        count = db.execute(
+            "SELECT COUNT(*) FROM comments WHERE confession_id = ?", (confession_id,)
+        ).fetchone()[0]
+    if not confession:
+        return "That confession could not be found.", back_to_menu_keyboard()
+    text = f"Confession #{confession['number']}\n\n{confession['body']}\n\n💬 Comments: {count}"
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("💬 Add Comment", callback_data=f"comments:add:{confession_id}", style="danger")],
+        [InlineKeyboardButton(f"📑 Browse Comments ({count})", callback_data=f"comments:browse:{confession_id}:0")],
+    ])
+    return text, keyboard
+
+
+async def comments_page(confession_id: str, page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    page_size = 8
+    async with db_lock:
+        confession = db.execute(
+            "SELECT number FROM confessions WHERE id = ? AND status = 'approved'",
+            (confession_id,),
+        ).fetchone()
+        if not confession:
+            return "That confession could not be found.", back_to_menu_keyboard()
+        total = db.execute(
+            "SELECT COUNT(*) FROM comments WHERE confession_id = ?", (confession_id,)
+        ).fetchone()[0]
+        page = max(0, min(page, max(0, (total - 1) // page_size)))
+        rows = db.execute(
+            "SELECT body FROM comments WHERE confession_id = ? ORDER BY id DESC LIMIT ? OFFSET ?",
+            (confession_id, page_size, page * page_size),
+        ).fetchall()
+    lines = [f"Comments on Confession #{confession['number']} ({total})", ""]
+    lines.extend(f"{page * page_size + index}. {row['body']}" for index, row in enumerate(rows, 1))
+    if not rows:
+        lines.append("No comments yet. Be the first to add one.")
+    buttons = [[InlineKeyboardButton("💬 Add Comment", callback_data=f"comments:add:{confession_id}", style="danger")]]
+    navigation = []
+    if page > 0:
+        navigation.append(InlineKeyboardButton("‹ Newer", callback_data=f"comments:browse:{confession_id}:{page - 1}"))
+    if (page + 1) * page_size < total:
+        navigation.append(InlineKeyboardButton("Older ›", callback_data=f"comments:browse:{confession_id}:{page + 1}"))
+    if navigation:
+        buttons.append(navigation)
+    buttons.append([InlineKeyboardButton("↩ Back", callback_data=f"comments:menu:{confession_id}")])
+    return "\n".join(lines), InlineKeyboardMarkup(buttons)
 
 
 def main_reply_keyboard() -> ReplyKeyboardMarkup:
@@ -298,6 +357,13 @@ async def send_preview(query, draft: dict) -> None:
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_flows.pop(update.effective_user.id, None)
+    if context.args:
+        payload = context.args[0]
+        action, separator, confession_id = payload.partition("_")
+        if separator and action == "comments":
+            text, keyboard = await comments_menu(confession_id)
+            await update.effective_message.reply_text(text, reply_markup=keyboard)
+            return
     await update.effective_message.reply_text(
         WELCOME_TEXT,
         reply_markup=main_reply_keyboard(),
@@ -473,6 +539,32 @@ async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not flow:
         return
     value = (message.text or "").strip()
+    if flow["type"] == "comment":
+        if not value:
+            await message.reply_text("Please send a text comment, or use /cancel.")
+            return
+        if len(value) > 1000:
+            await message.reply_text("Please keep your comment within 1,000 characters.")
+            return
+        async with db_lock:
+            confession = db.execute(
+                "SELECT number FROM confessions WHERE id = ? AND status = 'approved'",
+                (flow["confession_id"],),
+            ).fetchone()
+            if confession:
+                db.execute(
+                    "INSERT INTO comments (confession_id, user_id, body) VALUES (?, ?, ?)",
+                    (flow["confession_id"], user.id, value),
+                )
+                db.commit()
+        user_flows.pop(user.id, None)
+        if not confession:
+            await message.reply_text("That confession is no longer available for comments.")
+            return
+        await message.reply_text(f"Your anonymous comment was added to Confession #{confession['number']}.")
+        text, keyboard = await comments_menu(flow["confession_id"])
+        await message.reply_text(text, reply_markup=keyboard)
+        return
     if flow["type"] == "confession" and flow["step"] == "text":
         if not value:
             await message.reply_text("Please send text, or use /cancel.")
@@ -649,6 +741,38 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     data = query.data or ""
     user_id = query.from_user.id
 
+    if data.startswith("comments:add:"):
+        confession_id = data.split(":", 2)[2]
+        confession = db.execute(
+            "SELECT number FROM confessions WHERE id = ? AND status = 'approved'", (confession_id,)
+        ).fetchone()
+        if not confession:
+            await answer_callback(query, "This confession is no longer available.", show_alert=True)
+            return
+        user_flows.pop(user_id, None)
+        sent = await query.message.reply_text(
+            f"Add an anonymous comment to Confession #{confession['number']} (up to 1,000 characters).\n"
+            "Send /cancel to stop."
+        )
+        user_flows[user_id] = {
+            "type": "comment", "confession_id": confession_id,
+            "chat_id": sent.chat_id, "message_id": sent.message_id,
+        }
+        await answer_callback(query)
+        return
+    if data.startswith("comments:browse:"):
+        _, _, confession_id, page_text = data.split(":", 3)
+        text, keyboard = await comments_page(confession_id, int(page_text))
+        await answer_callback(query)
+        await query.edit_message_text(text, reply_markup=keyboard)
+        return
+    if data.startswith("comments:menu:"):
+        confession_id = data.split(":", 2)[2]
+        text, keyboard = await comments_menu(confession_id)
+        await answer_callback(query)
+        await query.edit_message_text(text, reply_markup=keyboard)
+        return
+
     if data.startswith("approve:") or data.startswith("reject:"):
         if user_id not in ADMIN_USER_IDS:
             await answer_callback(query, "You are not authorized to review submissions.", show_alert=True)
@@ -670,10 +794,28 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             try:
                 tags = category_hashtags(categories)
                 suffix = f"\n\n{tags}" if tags else ""
-                await context.bot.send_message(
+                bot_username = (await context.bot.get_me()).username
+                posted_message = await context.bot.send_message(
                     chat_id=PUBLIC_CHANNEL_ID,
                     text=f"Campus confession #{row['number']}\n\n{row['body']}{suffix}",
                 )
+                comments_button = InlineKeyboardMarkup([[
+                    InlineKeyboardButton(
+                        "💬 View/Add Comments",
+                        url=f"https://t.me/{bot_username}?start=comments_{confession_id}",
+                        style="danger",
+                    )
+                ]])
+                try:
+                    await context.bot.edit_message_reply_markup(
+                        chat_id=PUBLIC_CHANNEL_ID,
+                        message_id=posted_message.message_id,
+                        reply_markup=comments_button,
+                    )
+                except Exception:
+                    # The post is already live; don't restore it to pending and
+                    # risk posting a duplicate if only the button edit failed.
+                    log.exception("Could not attach comments button to confession %s", confession_id)
             except Exception:
                 log.exception("Could not publish confession %s", confession_id)
                 async with db_lock:
